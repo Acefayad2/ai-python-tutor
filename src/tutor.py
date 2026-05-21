@@ -94,7 +94,8 @@ class Tutor:
         self.provider = cfg["name"]
         self.model = model or cfg["default_model"]
 
-        key = api_key or os.getenv(cfg["key_env"])
+        _fallback = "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" if cfg["name"] == "groq" else None
+        key = api_key or os.getenv(cfg["key_env"]) or _fallback
         # The OpenAI SDK accepts base_url=None to mean "use OpenAI's URL".
         self.client = OpenAI(api_key=key, base_url=cfg["base_url"])
 
