@@ -1,149 +1,166 @@
-import streamlit as st
-import anthropic
+"""
+PyPal — Streamlit chat UI.
+
+Run with:
+    streamlit run app.py
+
+Expects an OPENAI_API_KEY in the environment (or in a .env file —
+see .env.example).
+"""
+
+from __future__ import annotations
+
 import os
 
-st.set_page_config(page_title="PyPal — AI Python Tutor", page_icon="🐍", layout="centered")
+import streamlit as st
+from dotenv import load_dotenv
 
-st.markdown("""
-    <style>
-        .stChatMessage { border-radius: 10px; }
-        .mode-badge {
-            display: inline-block;
-            background: #4FC3F7;
-            color: #1E2761;
-            font-size: 12px;
-            font-weight: bold;
-            padding: 2px 10px;
-            border-radius: 20px;
-            margin-bottom: 6px;
-        }
-        h1 { color: #1E2761; }
-    </style>
-""", unsafe_allow_html=True)
+from src.cost import explain_tokenization
+from src.prompts import MODE_LABELS
+from src.tutor import Tutor, get_provider_config
 
-st.title("🐍 PyPal — AI Python Tutor")
-st.caption("Powered by Anthropic Claude · Type naturally — no special commands needed")
+load_dotenv()  # pull OPENAI_API_KEY from .env if present
 
-SYSTEM_PROMPT = """You are an expert Python programming tutor for absolute beginners.
-Your job is to make learning Python approachable, fun, and effective.
+st.set_page_config(page_title="PyPal — Python Tutor", page_icon=":robot_face:")
 
-Always structure your responses using this format:
-📘 Concept Explanation: (clear, simple explanation)
-💻 Code Example: (annotated Python code)
-🏋️ Practice Exercise: (short coding challenge)
-💬 Encouragement: (motivating feedback)
+# ----- Session state --------------------------------------------------------
 
-Keep language simple, avoid jargon, and always encourage the student."""
-
-def detect_mode(text):
-    t = text.lower()
-    if any(k in t for k in ["error", "bug", "wrong", "fix", "doesn't work", "not working", "traceback"]):
-        return "🔧 Debug Mode"
-    elif any(k in t for k in ["exercise", "practice", "challenge", "quiz", "problem"]):
-        return "🏋️ Exercise Mode"
-    elif any(k in t for k in ["example", "show me", "demonstrate", "sample"]):
-        return "💻 Example Mode"
-    elif any(k in t for k in ["explain", "what is", "what are", "how does", "tell me", "define"]):
-        return "📘 Explain Mode"
-    else:
-        return "💬 Feedback Mode"
-
-def build_prompt(mode, user_input):
-    templates = {
-        "🔧 Debug Mode":    f"The student has a bug or error. Identify the problem, explain why it happens, and show the corrected code:\n\n{user_input}",
-        "🏋️ Exercise Mode": f"Create a beginner-friendly Python exercise on this topic. Include expected output and a hint:\n\n{user_input}",
-        "💻 Example Mode":  f"Provide a clear, well-commented Python code example for:\n\n{user_input}",
-        "📘 Explain Mode":  f"Explain this Python concept simply for a complete beginner:\n\n{user_input}",
-        "💬 Feedback Mode": f"Provide constructive, encouraging feedback on this student input:\n\n{user_input}",
-    }
-    return templates[mode]
-
-# ── Session state ──────────────────────────────────────────────
 if "messages" not in st.session_state:
+    # The visible chat transcript. We use a separate list for the tutor's
+    # message history so we can store extra metadata (mode, usage) for the UI
+    # without sending it back to the model.
     st.session_state.messages = []
-if "total_in" not in st.session_state:
-    st.session_state.total_in = 0
-if "total_out" not in st.session_state:
-    st.session_state.total_out = 0
 
-# ── API key ────────────────────────────────────────────────────
-api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-if not api_key:
-    api_key = st.sidebar.text_input("Anthropic API Key", type="password", placeholder="sk-ant-...")
-    if not api_key:
-        st.info("Enter your Anthropic API key in the sidebar to get started.")
-        st.stop()
+if "total_tokens" not in st.session_state:
+    st.session_state.total_tokens = 0
+if "total_cost" not in st.session_state:
+    st.session_state.total_cost = 0.0
+if "last_usage" not in st.session_state:
+    st.session_state.last_usage = None
 
-client = anthropic.Anthropic(api_key=api_key)
+# ----- Sidebar --------------------------------------------------------------
 
-# ── Sidebar stats ──────────────────────────────────────────────
 with st.sidebar:
-    st.markdown("### 📊 Session Stats")
-    total_in  = st.session_state.total_in
-    total_out = st.session_state.total_out
-    cost = (total_in * 3 / 1_000_000) + (total_out * 15 / 1_000_000)
-    st.metric("Input Tokens",  f"{total_in:,}")
-    st.metric("Output Tokens", f"{total_out:,}")
-    st.metric("Est. Cost",     f"${cost:.4f}")
-    if st.button("🔄 Reset Session"):
+    st.header("PyPal settings")
+
+    provider_cfg = get_provider_config()
+    st.caption(f"Provider: **{provider_cfg['name']}**  (set PROVIDER in .env to change)")
+
+    model = st.selectbox(
+        "Model",
+        provider_cfg["models"],
+        index=0,
+        help="Models exposed by the current provider. Switch providers in .env.",
+    )
+
+    mode_override = st.selectbox(
+        "Mode (auto-detect by default)",
+        ["auto", "explain", "example", "debug", "exercise", "feedback"],
+        index=0,
+        help="Pick a mode to force it. 'auto' uses keyword detection on your message.",
+    )
+
+    if st.button("Clear conversation"):
         st.session_state.messages = []
-        st.session_state.total_in = 0
-        st.session_state.total_out = 0
+        st.session_state.total_tokens = 0
+        st.session_state.total_cost = 0.0
+        st.session_state.last_usage = None
         st.rerun()
 
-    st.markdown("---")
-    st.markdown("### 💡 Try saying...")
-    st.markdown("""
-- `explain what a list is`
-- `show me a for loop`
-- `my code has an error`
-- `give me an exercise`
-- `here is my code: print('hi')`
-""")
+    st.divider()
+    st.subheader("Token + cost analysis")
+    st.caption("Required by the rubric. Updated after every reply.")
+    st.metric("Tokens used this session", f"{st.session_state.total_tokens:,}")
+    st.metric("Estimated cost (USD)", f"${st.session_state.total_cost:.5f}")
+    if st.session_state.last_usage:
+        u = st.session_state.last_usage
+        st.caption(
+            f"Last turn — prompt: {u.prompt_tokens}, "
+            f"completion: {u.completion_tokens}, "
+            f"cost: ${u.cost_usd:.5f}"
+        )
 
-# ── Chat history ───────────────────────────────────────────────
+    st.divider()
+    with st.expander("See how your last message was tokenized"):
+        last_user_msg = next(
+            (m["content"] for m in reversed(st.session_state.messages) if m["role"] == "user"),
+            None,
+        )
+        if last_user_msg:
+            info = explain_tokenization(last_user_msg, model=model)
+            st.write(f"**Total tokens in your message:** {info['total_tokens']}")
+            st.write("**First tokens (id → text):**")
+            for tid, piece in info["shown"]:
+                st.code(f"{tid:>6}  {piece!r}", language=None)
+            if info["truncated"]:
+                st.caption("…(more tokens not shown)")
+        else:
+            st.caption("Send a message first, then come back here.")
+
+# ----- Main pane ------------------------------------------------------------
+
+st.title(":robot_face: PyPal — your AI Python tutor")
+st.caption(
+    "Ask about a concept, paste broken code, request an example or exercise, "
+    "or share your attempt for feedback."
+)
+
+# Sanity check: API key present for the selected provider?
+key_env = provider_cfg["key_env"]
+if not os.getenv(key_env):
+    st.error(
+        f"No {key_env} found. Copy `.env.example` to `.env` and add your key, "
+        "then re-run `streamlit run app.py`."
+    )
+    st.stop()
+
+# Lazily build the tutor so model changes in the sidebar take effect.
+tutor = Tutor(model=model)
+
+# Replay the existing transcript.
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
-        if msg["role"] == "assistant" and "mode" in msg:
-            st.markdown(f'<span class="mode-badge">{msg["mode"]}</span>', unsafe_allow_html=True)
+        if msg["role"] == "assistant" and msg.get("mode_label"):
+            st.caption(f"Mode: {msg['mode_label']}")
         st.markdown(msg["content"])
 
-# ── Input ──────────────────────────────────────────────────────
-if user_input := st.chat_input("Ask me anything about Python..."):
-    mode = detect_mode(user_input)
-    prompt = build_prompt(mode, user_input)
-
+# Chat input.
+user_input = st.chat_input("Ask PyPal anything about Python…")
+if user_input:
     st.session_state.messages.append({"role": "user", "content": user_input})
     with st.chat_message("user"):
         st.markdown(user_input)
 
-    api_messages = []
-    for m in st.session_state.messages:
-        if m["role"] == "user":
-            api_messages.append({"role": "user", "content": m.get("prompt", m["content"])})
-        else:
-            api_messages.append({"role": "assistant", "content": m["content"]})
+    # Build the history we send to the model (text-only).
+    history = [
+        {"role": m["role"], "content": m["content"]}
+        for m in st.session_state.messages
+        if m["role"] in ("user", "assistant")
+    ][:-1]  # drop the message we just appended; reply() appends it itself
 
-    api_messages[-1] = {"role": "user", "content": prompt}
+    forced = None if mode_override == "auto" else mode_override
 
     with st.chat_message("assistant"):
-        st.markdown(f'<span class="mode-badge">{mode}</span>', unsafe_allow_html=True)
-        with st.spinner("Thinking..."):
-            response = client.messages.create(
-                model="claude-sonnet-4-6",
-                max_tokens=1024,
-                system=SYSTEM_PROMPT,
-                messages=api_messages,
-            )
-        reply = response.content[0].text
-        st.markdown(reply)
+        with st.spinner(f"PyPal is thinking… ({MODE_LABELS.get(forced or 'explain', 'auto')})"):
+            try:
+                reply = tutor.reply(user_input, history=history, forced_mode=forced)
+            except Exception as e:  # noqa: BLE001 — surface any API issue to the user
+                st.error(f"Sorry — the model call failed: {e}")
+                st.stop()
 
-    st.session_state.total_in  += response.usage.input_tokens
-    st.session_state.total_out += response.usage.output_tokens
+        st.caption(f"Mode: {reply.mode_label}")
+        st.markdown(reply.content)
 
-    st.session_state.messages.append({
-        "role": "assistant",
-        "content": reply,
-        "mode": mode,
-        "prompt": prompt
-    })
+    # Persist for replay + update the cost counters.
+    st.session_state.messages.append(
+        {
+            "role": "assistant",
+            "content": reply.content,
+            "mode": reply.mode,
+            "mode_label": reply.mode_label,
+        }
+    )
+    st.session_state.total_tokens += reply.usage.total_tokens
+    st.session_state.total_cost += reply.usage.cost_usd
+    st.session_state.last_usage = reply.usage
+    st.rerun()
