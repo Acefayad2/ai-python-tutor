@@ -1,4 +1,4 @@
-# AI Python Tutor
+# PyPal — AI Python Tutor
 
 An AI-powered tutoring system for introductory Python programming, built with Anthropic's Claude API.
 
